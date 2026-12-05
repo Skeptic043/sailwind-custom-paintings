@@ -8,7 +8,7 @@ using UnityEngine;
 
 namespace CustomPaintings
 {
-    [BepInPlugin(Id, "Custom Paintings", "0.1.10")]
+    [BepInPlugin(Id, "Custom Paintings", "0.2.4")]
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string Id = PictureStore.Key;
@@ -19,15 +19,29 @@ namespace CustomPaintings
         private static ConfigEntry<KeyboardShortcut> screenshotKey;
         private static ConfigEntry<string> screenshotFolder;
         private static ConfigEntry<bool> screenshotNotice;
+        private static ConfigEntry<int> randomInterval;
+        private static ConfigEntry<string> randomChanges;
+        private static ConfigEntry<bool> sharedExclusions;
+        private static ConfigEntry<int> oilStrength;
+        private static ConfigEntry<int> pixelation;
+        private const string AllPaintings = "All paintings", PerPainting = "Per painting";
+        internal const int MaxInterval = 1440;
+        private static string memoryPath;
         private Harmony harmony;
 
         internal static ManualLogSource Log { get; private set; }
         internal static PictureStore Store { get; } = new PictureStore();
+        internal static PictureMemory Memory { get; } = new PictureMemory();
 
         // Read on every use so Configuration Manager edits apply immediately.
         internal static string PictureFolders => pictureFolders.Value;
         internal static int MaxSize => maxSize.Value;
         internal static bool Compress => compress.Value;
+        internal static int RandomInterval => randomInterval.Value;
+        internal static bool ChangeAllPaintings => randomChanges.Value != PerPainting;
+        internal static bool SharedExclusions => sharedExclusions.Value;
+        internal static int FilterStrength(PictureFilter filter) =>
+            filter == PictureFilter.Oil ? oilStrength.Value : filter == PictureFilter.Pixel ? pixelation.Value : 0;
         internal static string ScreenshotFolder
         {
             get
@@ -53,12 +67,31 @@ namespace CustomPaintings
                 "Folder screenshots are saved in. Blank uses BepInEx/Custom Paintings Screenshots.");
             screenshotNotice = Config.Bind("Screenshots", "Screenshot notification", true,
                 "Shows the game's notification scroll saying \"Screenshot taken\" after each screenshot.");
+            randomInterval = Config.Bind("Random pictures", "Random interval", 10, new ConfigDescription(
+                "Minutes between new pictures on random paintings. When intervals are set per painting, this is the starting interval for a painting made random. Time stops while the game is paused. 0 changes them only when a save loads.",
+                new AcceptableValueRange<int>(0, MaxInterval)));
+            randomChanges = Config.Bind("Random pictures", "Random changes", AllPaintings, new ConfigDescription(
+                "Intervals apply to all paintings or are set per painting",
+                new AcceptableValueList<string>(AllPaintings, PerPainting)));
+            sharedExclusions = Config.Bind("Random pictures", "Shared exclusions", false,
+                "Exclusions apply globally when enabled. Exclusions apply per painting when disabled");
+            oilStrength = Config.Bind("Filters", "Oil strength", 50, new ConfigDescription(
+                "How strongly the Oil filter turns pictures into brush strokes, with a slightly warm, faded tone and a canvas texture.",
+                new AcceptableValueRange<int>(0, 100)));
+            pixelation = Config.Bind("Filters", "Pixelation", 50, new ConfigDescription(
+                "How large the Pixel filter's pixels are. 0 is 256 pixels across the picture's longer side and 100 is 32.",
+                new AcceptableValueRange<int>(0, 100)));
+            memoryPath = Path.Combine(Paths.ConfigPath, Id + ".pictures.json");
+            LoadMemory();
             try
             {
                 gameObject.AddComponent<PictureTextures>();
                 gameObject.AddComponent<PicturePicker>();
+                gameObject.AddComponent<RandomPictures>();
                 maxSize.SettingChanged += (_, __) => PictureTextures.Instance?.ReloadAll();
                 compress.SettingChanged += (_, __) => PictureTextures.Instance?.ReloadAll();
+                oilStrength.SettingChanged += (_, __) => PictureTextures.Instance?.ReloadFilter(PictureFilter.Oil);
+                pixelation.SettingChanged += (_, __) => PictureTextures.Instance?.ReloadFilter(PictureFilter.Pixel);
                 harmony = new Harmony(Id);
                 harmony.PatchAll(typeof(Plugin).Assembly);
                 Logger.LogInfo("Custom Paintings loaded.");
@@ -105,6 +138,41 @@ namespace CustomPaintings
             for (int copy = 2; File.Exists(path); copy++) path = Path.Combine(folder, $"{name} ({copy}).png");
             ScreenCapture.CaptureScreenshot(path);
             Log.LogInfo("Screenshot saved to " + path);
+        }
+
+        private static void LoadMemory()
+        {
+            string json = null;
+            try { if (File.Exists(memoryPath)) json = File.ReadAllText(memoryPath); }
+            catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
+            {
+                Log.LogWarning("Picture settings could not be read: " + exception.Message);
+            }
+            if (!Memory.Load(json))
+                Log.LogWarning("Picture settings could not be read and are left unchanged until a picture is rotated or excluded: " + Memory.Problem);
+        }
+
+        private static void SaveMemory()
+        {
+            if (!Memory.Writable) return;
+            try { File.WriteAllText(memoryPath, Memory.Serialize()); }
+            catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
+            {
+                Log.LogWarning("Picture settings could not be saved: " + exception.Message);
+            }
+        }
+
+        internal static void RememberRotation(string path, int degrees)
+        {
+            if (path == null) return;
+            Memory.SetRotation(path, degrees);
+            SaveMemory();
+        }
+
+        internal static void ToggleSharedExcluded(string path)
+        {
+            Memory.ToggleExcluded(path);
+            SaveMemory();
         }
 
         private static void Guard(string patch, Action action)
@@ -160,8 +228,8 @@ namespace CustomPaintings
                 var picker = PicturePicker.Instance;
                 if (picker == null || !picker.IsOpen) return true;
                 if (!Input.GetKeyDown("escape") && !Input.GetKeyDown("f10") && !Input.GetKeyDown(KeyCode.JoystickButton6)) return true;
-                // Escape first ends typing in the search field, then closes the menu.
-                Guard("escape", () => { if (picker.SearchFocused) picker.Blur(); else picker.Close(); });
+                // Escape first ends typing in a field, then closes the menu.
+                Guard("escape", () => { if (picker.Typing) picker.Blur(); else picker.Close(); });
                 return false;
             }
         }
@@ -301,6 +369,7 @@ namespace CustomPaintings
         private static void Reset()
         {
             PicturePicker.Instance?.Close();
+            RandomPictures.Instance?.Reset();
             Store.Reset();
             // A save without mod data keeps the previous session's dictionary.
             GameState.modData.Remove(PictureStore.Key);

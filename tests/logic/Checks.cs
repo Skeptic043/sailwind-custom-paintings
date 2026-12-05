@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 
@@ -24,6 +25,11 @@ namespace CustomPaintings
             CanvasShapes();
             Saves();
             Folders();
+            RandomSaves();
+            RandomFolders();
+            RandomPicks();
+            Memory();
+            Filters();
             Console.WriteLine(failures == 0 ? "All logic checks passed." : failures + " logic check(s) failed.");
             return failures == 0 ? 0 : 1;
         }
@@ -187,6 +193,153 @@ namespace CustomPaintings
             Check(missing.Count == 0 && missingProblem != null, "a missing folder reports a problem instead of failing");
             Check(PictureLibrary.PageCount(0, 10) == 1 && PictureLibrary.PageCount(10, 10) == 1 && PictureLibrary.PageCount(11, 10) == 2,
                 "page counts round up and never drop below one");
+        }
+
+        private static void RandomSaves()
+        {
+            var store = new PictureStore();
+            store.Set(1, 120, @"D:\Pictures\boat.png", FitMode.Fill, null);
+            Check(!store.Serialize().Contains("Source") && !store.Serialize().Contains("Excluded"),
+                "a chosen picture saves no random fields");
+            var excluded = new List<string> { @"D:\Pictures\Ships\Old", @"D:\Pictures\Ships\wreck.png" };
+            store.Set(2, 121, @"D:\Pictures\Ships\brig.png", FitMode.Fit, null, 90, @"D:\Pictures\Ships", excluded, 25);
+            store.Set(3, 122, @"D:\Pictures\cat.png", FitMode.Fill, null, 0, null, null, 25);
+            excluded.Clear();
+            var loaded = new PictureStore();
+            Check(loaded.Load(store.Serialize()) && loaded.TryGet(2, 121, out var record) &&
+                record.Source == @"D:\Pictures\Ships" && record.Path == @"D:\Pictures\Ships\brig.png" &&
+                record.Excluded.SequenceEqual(new[] { @"D:\Pictures\Ships\Old", @"D:\Pictures\Ships\wreck.png" }) && record.Interval == 25,
+                "a random painting's folder, current pick, exclusions and interval round-trip, unaffected by later list changes");
+            Check(loaded.TryGet(3, 122, out record) && record.Interval == 0 &&
+                store.Serialize().Split(new[] { "Interval" }, StringSplitOptions.None).Length == 2,
+                "a chosen picture keeps no interval");
+            var older = new PictureStore();
+            Check(older.Load("{\"Schema\":1,\"Pictures\":[{\"InstanceId\":5,\"PrefabIndex\":1,\"Path\":\"a.png\",\"Rotation\":90}]}") &&
+                older.TryGet(5, 1, out record) && record.Source == null && record.Excluded == null && record.TurnDegrees == 90,
+                "a 0.1.10 save loads as a chosen picture with its rotation");
+        }
+
+        private static void RandomFolders()
+        {
+            Check(PictureLibrary.IsWithin(@"D:\Pics\a.png", @"D:\Pics") && PictureLibrary.IsWithin(@"D:\Pics", @"d:\pics\") &&
+                PictureLibrary.IsWithin(@"D:\Pics\x\y.png", @"D:/Pics/x") && !PictureLibrary.IsWithin(@"D:\Pics2\a.png", @"D:\Pics") &&
+                !PictureLibrary.IsWithin(@"D:\Pics", @"D:\Pics\x") && !PictureLibrary.IsWithin(null, @"D:\Pics"),
+                "a path is inside a folder only at a folder boundary, ignoring case and slash style");
+            var excluded = new List<string> { @"D:\Pics\Old", @"D:\Pics\New\bad.png" };
+            Check(PictureLibrary.IsExcluded(@"D:\Pics\Old\Deep\a.png", excluded) && PictureLibrary.IsExcluded(@"D:\Pics\new\BAD.png", excluded) &&
+                !PictureLibrary.IsExcluded(@"D:\Pics\New\good.png", excluded) && !PictureLibrary.IsExcluded(@"D:\Pics\Older\a.png", excluded) &&
+                !PictureLibrary.IsExcluded(@"D:\Pics\a.png", null),
+                "an excluded folder excludes everything below it, and an excluded picture only itself");
+            PictureLibrary.ToggleExcluded(excluded, @"d:\pics\old\");
+            PictureLibrary.ToggleExcluded(excluded, @"D:\Pics\Ships");
+            Check(excluded.SequenceEqual(new[] { @"D:\Pics\New\bad.png", @"D:\Pics\Ships" }), "toggling excludes a path or includes it again");
+
+            string root = Path.Combine(Path.GetTempPath(), "custompaintings-random-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(root, "One", "Deep", "Deeper"));
+                Directory.CreateDirectory(Path.Combine(root, "Two"));
+                foreach (string file in new[] { "top.png", "notes.txt", "One/a.jpg", "One/Deep/b.jpeg", "One/Deep/Deeper/c.PNG", "Two/d.png" })
+                    File.WriteAllBytes(Path.Combine(root, file), new byte[0]);
+                var all = PictureLibrary.Collect(root).Select(path => path.Substring(root.Length + 1).Replace('\\', '/')).OrderBy(p => p, StringComparer.Ordinal).ToList();
+                Check(all.SequenceEqual(new[] { "One/Deep/Deeper/c.PNG", "One/Deep/b.jpeg", "One/a.jpg", "Two/d.png", "top.png" }),
+                    "a random folder includes pictures in all its subfolders and nothing else");
+                var one = PictureLibrary.Collect(Path.Combine(root, "One"));
+                Check(one.Count == 3, "choosing a subfolder picks only from that subfolder and below");
+            }
+            finally { Directory.Delete(root, true); }
+            Check(PictureLibrary.Collect(Path.Combine(root, "gone")).Count == 0, "a missing random folder has nothing to pick");
+        }
+
+        private static void RandomPicks()
+        {
+            var random = new Random(4);
+            var candidates = new List<string> { "a", "b", "c", "d", "e" };
+            var shown = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string current = "a";
+            bool neverCurrent = true, fullRounds = true;
+            for (int round = 0; round < 20; round++)
+            {
+                var seen = new HashSet<string>();
+                for (int i = 0; i < candidates.Count - 1; i++)
+                {
+                    string next = PictureLibrary.NextRandom(candidates, current, shown, random);
+                    if (next == current) neverCurrent = false;
+                    if (!seen.Add(next)) fullRounds = false;
+                    current = next;
+                }
+            }
+            Check(neverCurrent, "a random pick never repeats the picture showing now");
+            Check(fullRounds, "every other picture is shown once before any repeats");
+            Check(PictureLibrary.NextRandom(new List<string> { "only.png" }, "ONLY.png", shown, random) == "only.png",
+                "a folder with one picture keeps showing it");
+            Check(PictureLibrary.NextRandom(new List<string>(), "a", shown, random) == null, "an empty folder gives no pick");
+        }
+
+        private static void Filters()
+        {
+            Check(PictureFilters.PixelBlocks(0f) == 256 && PictureFilters.PixelBlocks(1f) == 32 &&
+                PictureFilters.PixelBlocks(.5f) < 256 && PictureFilters.PixelBlocks(.5f) > 32,
+                "pixelation runs from 256 to 32 squares along the longer side");
+            // A 512x256 picture, left half red and right half blue, with spare bytes after it like mipmap space.
+            int w = 512, h = 256;
+            var picture = new byte[w * h * 3 + 100];
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    int i = (y * w + x) * 3;
+                    picture[i] = (byte)(x < w / 2 ? 200 : 0);
+                    picture[i + 2] = (byte)(x < w / 2 ? 0 : 200);
+                }
+            var pixels = PictureFilters.Apply(PictureFilter.Pixel, 100, (byte[])picture.Clone(), w, h, out int pw, out int ph);
+            Check(pw == 32 && ph == 16 && pixels.Length == 32 * 16 * 3, "Pixel shrinks the picture to its squares, keeping its shape");
+            Check(pixels[0] == 200 && pixels[2] == 0 && pixels[(31) * 3 + 2] == 200 && pixels[31 * 3] == 0,
+                "each square is the average colour of the area it covers");
+            var small = new byte[20 * 10 * 3];
+            Check(PictureFilters.Apply(PictureFilter.Pixel, 0, small, 20, 10, out int sw, out int sh) == small && sw == 20 && sh == 10,
+                "a picture already smaller than the squares is left as it is");
+
+            var oil = PictureFilters.Apply(PictureFilter.Oil, 100, (byte[])picture.Clone(), w, h, out int ow, out int oh);
+            int left = (h / 2 * w + 10) * 3, right = (h / 2 * w + w - 10) * 3;
+            Check(ow == w && oh == h && oil[left] > oil[left + 2] && oil[right + 2] > oil[right] &&
+                oil.Skip(w * h * 3).All(b => b == 0),
+                "Oil keeps the picture's size and its hard edges, and leaves bytes after the picture alone");
+            Check(PictureFilters.Apply(PictureFilter.Oil, 0, (byte[])picture.Clone(), w, h, out _, out _).SequenceEqual(picture) &&
+                PictureFilters.Apply(PictureFilter.None, 100, (byte[])picture.Clone(), w, h, out _, out _).SequenceEqual(picture),
+                "Oil at 0 and no filter leave the picture unchanged");
+
+            var store = new PictureStore();
+            store.Set(1, 120, "a.png", FitMode.Fill, null, 0, null, null, 0, PictureFilter.Oil);
+            store.Set(2, 120, "b.png", FitMode.Fill, null);
+            var loaded = new PictureStore();
+            Check(loaded.Load(store.Serialize()) && loaded.TryGet(1, 120, out var record) && record.FilterKind == PictureFilter.Oil &&
+                loaded.TryGet(2, 120, out record) && record.FilterKind == PictureFilter.None && !store.Serialize().Contains("None"),
+                "a painting's filter round-trips, and no filter is left out of the save");
+            var future = new PictureStore();
+            Check(future.Load("{\"Schema\":1,\"Pictures\":[{\"InstanceId\":5,\"PrefabIndex\":1,\"Path\":\"a.png\",\"Filter\":\"Watercolour\"}]}") &&
+                future.TryGet(5, 1, out record) && record.FilterKind == PictureFilter.None, "an unknown filter shows the picture unfiltered");
+        }
+
+        private static void Memory()
+        {
+            var memory = new PictureMemory();
+            Check(memory.Load(null) && memory.Rotation(@"D:\a.png") == 0, "an unrotated picture is upright");
+            memory.SetRotation(@"D:\Pics\a.png", 90);
+            memory.SetRotation(@"D:\Pics\b.png", 450);
+            memory.SetRotation(@"D:\Pics\c.png", 180);
+            memory.SetRotation(@"D:\Pics\c.png", 0);
+            memory.ToggleExcluded(@"D:\Pics\Old");
+            string json = memory.Serialize();
+            var loaded = new PictureMemory();
+            Check(loaded.Load(json) && loaded.Rotation(@"d:\pics\A.PNG") == 90 && loaded.Rotation(@"D:\Pics\b.png") == 90 &&
+                loaded.Rotation(@"D:\Pics\c.png") == 0 && !json.Contains("c.png"),
+                "each picture's rotation round-trips, and upright pictures are not stored");
+            Check(loaded.Excluded.SequenceEqual(new[] { @"D:\Pics\Old" }), "shared exclusions round-trip");
+            var refused = new PictureMemory();
+            Check(!refused.Load("{broken") && !refused.Writable && refused.Rotation(@"D:\Pics\a.png") == 0,
+                "an unreadable picture settings file is left unwritten");
+            refused.SetRotation(@"D:\Pics\a.png", 270);
+            Check(refused.Writable, "rotating a picture replaces an unreadable picture settings file");
         }
     }
 }

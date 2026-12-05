@@ -18,11 +18,23 @@ namespace CustomPaintings
         [DataMember(EmitDefaultValue = false)] public string Background;
         // Clockwise degrees. Older versions ignore it and show the picture upright.
         [DataMember(EmitDefaultValue = false)] public int Rotation;
+        // The folder a random painting picks from, or null for a chosen picture. Path holds the
+        // current pick, so older versions keep showing it.
+        [DataMember(EmitDefaultValue = false)] public string Source;
+        // Folders and pictures this painting never picks at random.
+        [DataMember(EmitDefaultValue = false)] public List<string> Excluded;
+        // Minutes between picks when intervals are set per painting. 0 picks only on load.
+        [DataMember(EmitDefaultValue = false)] public int Interval;
+        // Omitted when there is no filter. Older versions show the picture unfiltered.
+        [DataMember(EmitDefaultValue = false)] public string Filter;
 
         // An unknown mode, for example from a newer version, falls back to Fill.
         public FitMode FitMode => Mode != null && Enum.IsDefined(typeof(FitMode), Mode)
             ? (FitMode)Enum.Parse(typeof(FitMode), Mode) : FitMode.Fill;
         public string BackgroundColor => Background ?? DefaultBackground;
+        // An unknown filter, for example from a newer version, shows the picture unfiltered.
+        public PictureFilter FilterKind => Filter != null && Enum.IsDefined(typeof(PictureFilter), Filter)
+            ? (PictureFilter)Enum.Parse(typeof(PictureFilter), Filter) : PictureFilter.None;
         public int TurnDegrees => PictureFit.Rotation(Rotation);
         public const string DefaultBackground = "#000000";
     }
@@ -108,7 +120,8 @@ namespace CustomPaintings
 
         // Choosing a picture is the player's decision to replace unreadable saved data, which
         // otherwise would silently keep every new choice out of the save.
-        public void Set(int instanceId, int prefabIndex, string path, FitMode mode, string background, int rotation = 0)
+        public void Set(int instanceId, int prefabIndex, string path, FitMode mode, string background, int rotation = 0,
+            string source = null, List<string> excluded = null, int interval = 0, PictureFilter filter = PictureFilter.None)
         {
             Writable = true;
             records[instanceId] = new PictureRecord
@@ -117,6 +130,10 @@ namespace CustomPaintings
                 Mode = mode == FitMode.Fill ? null : mode.ToString(),
                 Background = background == null || background == PictureRecord.DefaultBackground ? null : background,
                 Rotation = PictureFit.Rotation(rotation),
+                Source = source,
+                Excluded = excluded != null && excluded.Count > 0 ? new List<string>(excluded) : null,
+                Interval = source != null ? interval : 0,
+                Filter = filter == PictureFilter.None ? null : filter.ToString(),
             };
         }
 

@@ -28,11 +28,14 @@ namespace CustomPaintings
         private const float PageDistance = 1.3f + 2.4f * .5f;
         // Buttons and thumbnails sit this far in front of the page plane, in page units.
         private const float TargetDepth = .035f;
+        // Reopening within this many real seconds returns to the same folder, page, search and mode.
+        private const float RememberSeconds = 300f;
         private static readonly float[] RowY = { .86f, .24f, -.38f, -1.00f };
         private static readonly Color Ink = new Color(.06f, .035f, .02f, 1f);
         private static readonly Color MutedInk = new Color(.27f, .21f, .17f, 1f);
         private static readonly Color MarkInk = new Color(.45f, .08f, .03f, 1f);
         private static readonly Color Placeholder = new Color(.85f, .80f, .70f, 1f);
+        private static readonly Color ExcludedTint = new Color(.45f, .42f, .38f, 1f);
         private static readonly FieldInfo ChoiceUiField = AccessTools.Field(typeof(StartMenu), "chooseIslandUI");
         private static readonly string[] Swatches =
             { "#000000", "#FFFFFF", "#E8DCC0", "#7A7A7A", "#2B2B2B", "#1F2F4A", "#5A1E1E", "#3E2A1A" };
@@ -44,7 +47,7 @@ namespace CustomPaintings
             public Material ThumbMaterial;
             public TextMesh Caption, Status;
             public LibraryEntry Entry;
-            public bool HasEntry, WaitingForThumbnail;
+            public bool HasEntry, WaitingForThumbnail, Excluded;
         }
 
         private GameObject holder;
@@ -60,8 +63,8 @@ namespace CustomPaintings
         private readonly Cell[] cells = new Cell[PerPage];
         private readonly List<MenuButton> targets = new List<MenuButton>();
         private MenuButton hovered;
-        private TextMesh pathText, pageText, messageText, borderLabel;
-        private MenuButton backButton, searchButton, clearButton, previousButton, nextButton, rotateButton;
+        private TextMesh titleText, pathText, pageText, messageText, borderLabel;
+        private MenuButton backButton, searchButton, clearButton, previousButton, nextButton, rotateButton, randomButton, excludeButton, intervalButton, filterButton;
         private MenuButton[] modeButtons;
         private MenuButton[] swatchButtons;
 
@@ -78,11 +81,20 @@ namespace CustomPaintings
         private FitMode mode;
         private string background;
         private int rotation;
+        private PictureFilter filter;
+        // Clicking a folder or picture includes or excludes it from random picks instead of opening or choosing it.
+        private bool excluding;
+        // Typing a painting's own interval, in minutes.
+        private bool intervalFocused;
+        private string intervalText = "";
+        private float closedAt = float.NegativeInfinity;
+        private PaintingPicture lastPainting;
+        private string shownPath;
         private readonly List<string> wanted = new List<string>();
 
         internal static PicturePicker Instance { get; private set; }
         public bool IsOpen => enabled;
-        public bool SearchFocused => enabled && searchFocused;
+        public bool Typing => enabled && (searchFocused || intervalFocused);
 
         private void Awake()
         {
@@ -97,15 +109,36 @@ namespace CustomPaintings
             mode = painting.Mode;
             background = painting.Background;
             rotation = painting.Rotation;
+            filter = painting.Filter;
             var configured = PictureLibrary.ParseFolders(Plugin.PictureFolders);
             // Screenshots are listed once the first one exists.
             string screenshots = Plugin.ScreenshotFolder;
-            if (Directory.Exists(screenshots) && !configured.Exists(path => SamePath(path, screenshots))) configured.Add(screenshots);
-            if (!SameFolders(configured, roots)) { roots = configured; rootIndex = -1; folder = null; page = 0; }
+            if (Directory.Exists(screenshots) && !configured.Exists(path => PictureLibrary.SamePath(path, screenshots))) configured.Add(screenshots);
+            if (!SameFolders(configured, roots) || Time.unscaledTime - closedAt > RememberSeconds)
+            {
+                roots = configured;
+                rootIndex = -1;
+                folder = null;
+                page = 0;
+                query = "";
+                excluding = false;
+            }
+            // Exclude mode belongs to the painting it was turned on for.
+            if (painting != lastPainting) excluding = false;
+            lastPainting = painting;
+            // A random painting opens at the folder it picks from, so it is clear random is on.
+            int sourceRoot = painting.IsRandom ? roots.FindIndex(path => PictureLibrary.IsWithin(painting.Source, path)) : -1;
+            if (sourceRoot >= 0 && Directory.Exists(painting.Source) && !PictureLibrary.SamePath(folder, painting.Source))
+            {
+                rootIndex = sourceRoot;
+                folder = painting.Source;
+                page = 0;
+                query = "";
+            }
             // The last folder is reopened while it still exists inside its configured folder.
             if (rootIndex >= 0 && !Inside(folder, roots[rootIndex])) folder = roots[rootIndex];
-            query = "";
             searchFocused = false;
+            intervalFocused = false;
             LoadListing(keepPage: true);
 
             // The pause menu's placement (StartMenu.MoveMenuToPlayer), at its scale.
@@ -140,23 +173,34 @@ namespace CustomPaintings
             enabled = false;
             target = null;
             searchFocused = false;
+            intervalFocused = false;
+            closedAt = Time.unscaledTime;
             if (hovered != null) hovered.Hovered = false;
             hovered = null;
             if (holder != null) holder.SetActive(false);
             PictureTextures.Instance?.ClearThumbnails();
-            MouseLook.ToggleMouseLookAndCursor(true);
-            Refs.SetPlayerControl(true);
-            StartCoroutine(ClearSettingsFlag());
+            StartCoroutine(ReturnControl());
         }
 
-        private static IEnumerator ClearSettingsFlag()
+        // The click that closed the menu is still down. Sailwind's pointer would take its press as a
+        // click on the painting and pick it up, and its release as dropping or throwing a held one,
+        // so control returns once the button is up, a frame after its release.
+        private IEnumerator ReturnControl()
         {
+            do yield return null;
+            while (Input.GetMouseButton(0) || GameInput.GetKey(InputName.PickUp));
+            yield return null;
+            // Reopened meanwhile.
+            if (enabled) yield break;
+            MouseLook.ToggleMouseLookAndCursor(true);
+            Refs.SetPlayerControl(true);
             yield return new WaitForEndOfFrame();
-            GameState.wasInSettingsMenu = false;
+            if (!enabled) GameState.wasInSettingsMenu = false;
         }
 
         public void Blur()
         {
+            if (intervalFocused) CommitInterval();
             searchFocused = false;
             Refresh();
         }
@@ -166,6 +210,9 @@ namespace CustomPaintings
             // The painting was destroyed, for example by loading a save.
             if (target == null || GameState.currentlyLoading || holder == null) { Close(); return; }
             if (searchFocused) ReadSearchInput();
+            else if (intervalFocused) ReadIntervalInput();
+            // A random pick arrives after the folder has been listed.
+            if (!PictureLibrary.SamePath(shownPath, target.Path) || (target.Path != null && target.Rotation != rotation)) Refresh();
             float wheel = Input.GetAxis("Mouse ScrollWheel");
             if (wheel > 0f) ChangePage(-1);
             else if (wheel < 0f) ChangePage(1);
@@ -191,6 +238,9 @@ namespace CustomPaintings
                 }
             }
             if (next == null || !(Input.GetMouseButtonDown(0) || GameInput.GetKeyDown(InputName.PickUp))) return;
+            // Clicking anything else ends typing in the search or interval field.
+            if (next != searchButton) searchFocused = false;
+            if (next != intervalButton && intervalFocused) CommitInterval();
             var clickSounds = UISoundPlayer.instance;
             if (clickSounds != null) clickSounds.PlayUIClickSound();
             next.OnActivate();
@@ -233,6 +283,42 @@ namespace CustomPaintings
             if (query != before || searchFocused != wasFocused) Refresh();
         }
 
+        private void ReadIntervalInput()
+        {
+            string before = intervalText;
+            foreach (char character in Input.inputString)
+            {
+                if (character == '\b') { if (intervalText.Length > 0) intervalText = intervalText.Substring(0, intervalText.Length - 1); }
+                else if (character == '\n' || character == '\r') { CommitInterval(); Refresh(); return; }
+                else if (char.IsDigit(character) && intervalText.Length < 4) intervalText += character;
+            }
+            if (intervalText != before) Refresh();
+        }
+
+        // Clicking again with nothing typed changes pictures only on load.
+        private void ToggleInterval()
+        {
+            if (intervalFocused && intervalText.Length == 0)
+            {
+                intervalFocused = false;
+                target.SetInterval(0);
+            }
+            else if (intervalFocused) CommitInterval();
+            else
+            {
+                intervalFocused = true;
+                intervalText = "";
+            }
+            Refresh();
+        }
+
+        // Nothing typed keeps the painting's interval.
+        private void CommitInterval()
+        {
+            intervalFocused = false;
+            if (intervalText.Length > 0) target.SetInterval(Math.Min(int.Parse(intervalText), Plugin.MaxInterval));
+        }
+
         // Navigation
 
         private void LoadListing(bool keepPage = false)
@@ -267,12 +353,12 @@ namespace CustomPaintings
         private void Back()
         {
             if (rootIndex < 0) return;
-            if (SamePath(folder, roots[rootIndex]))
+            if (PictureLibrary.SamePath(folder, roots[rootIndex]))
             {
                 rootIndex = -1;
                 folder = null;
             }
-            else folder = Path.GetDirectoryName(Normalize(folder));
+            else folder = Path.GetDirectoryName(PictureLibrary.Normalize(folder));
             query = "";
             searchFocused = false;
             LoadListing();
@@ -281,14 +367,9 @@ namespace CustomPaintings
 
         private bool AtTop => rootIndex < 0;
 
-        private static string Normalize(string path) => path?.TrimEnd('\\', '/');
-
-        private static bool SamePath(string a, string b) =>
-            string.Equals(Normalize(a), Normalize(b), StringComparison.OrdinalIgnoreCase);
-
         private static bool Inside(string path, string rootPath) =>
             path != null && Directory.Exists(path) &&
-            Normalize(path).StartsWith(Normalize(rootPath), StringComparison.OrdinalIgnoreCase);
+            PictureLibrary.Normalize(path).StartsWith(PictureLibrary.Normalize(rootPath), StringComparison.OrdinalIgnoreCase);
 
         private static bool SameFolders(List<string> a, List<string> b)
         {
@@ -300,10 +381,10 @@ namespace CustomPaintings
         private string PathLabel()
         {
             if (rootIndex < 0) return "Picture folders";
-            string rootPath = Normalize(roots[rootIndex]);
+            string rootPath = PictureLibrary.Normalize(roots[rootIndex]);
             string name = Path.GetFileName(rootPath);
             if (string.IsNullOrEmpty(name)) name = rootPath;
-            string current = Normalize(folder);
+            string current = PictureLibrary.Normalize(folder);
             string rest = current.Length > rootPath.Length ? current.Substring(rootPath.Length).Trim('\\', '/') : "";
             if (rest.Length == 0) return name;
             return name + " / " + string.Join(" / ", rest.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries));
@@ -324,23 +405,42 @@ namespace CustomPaintings
             var cell = cells[index];
             if (target == null || !cell.HasEntry) return;
             searchFocused = false;
+            if (excluding)
+            {
+                target.ToggleExcluded(cell.Entry.Path);
+                Refresh();
+                return;
+            }
             if (cell.Entry.IsFolder) { Enter(cell.Entry); return; }
-            target.Choose(cell.Entry.Path, mode, background, rotation);
+            // The picture showing now keeps its rotation, which may come from an older save.
+            int turn = PictureLibrary.SamePath(cell.Entry.Path, target.Path) ? target.Rotation : Plugin.Memory.Rotation(cell.Entry.Path);
+            target.Choose(cell.Entry.Path, mode, background, turn, filter);
             Close();
         }
+
+        // Turns random on for the open folder, or off again, keeping the picture showing now.
+        private void ToggleRandom()
+        {
+            if (target.IsRandom) target.StopRandom();
+            else target.ChooseRandom(folder, mode, background, filter);
+            Refresh();
+        }
+
+        // Exclusions can be set anywhere inside the folder the painting picks from.
+        private bool CanExclude => target != null && target.IsRandom && !AtTop && PictureLibrary.IsWithin(folder, target.Source);
 
         // Applies straight away to a painting already showing a picture, otherwise to the next one chosen.
         private void SetMode(FitMode next)
         {
             mode = next;
-            target.SetFit(mode, background, rotation);
+            target.SetFit(mode, background, rotation, filter);
             Refresh();
         }
 
         private void SetBackground(string color)
         {
             background = color;
-            target.SetFit(mode, background, rotation);
+            target.SetFit(mode, background, rotation, filter);
             Refresh();
         }
 
@@ -348,7 +448,17 @@ namespace CustomPaintings
         private void Rotate()
         {
             rotation = PictureFit.Rotation(rotation + 90);
-            target.SetFit(mode, background, rotation);
+            target.SetFit(mode, background, rotation, filter);
+            // The picture keeps this rotation wherever it is shown again.
+            Plugin.RememberRotation(target.Path, rotation);
+            Refresh();
+        }
+
+        // Cycles None, Oil and Pixel. Applies straight away to a picture showing now, otherwise to the next one.
+        private void CycleFilter()
+        {
+            filter = (PictureFilter)(((int)filter + 1) % Enum.GetValues(typeof(PictureFilter)).Length);
+            target.SetFit(mode, background, rotation, filter);
             Refresh();
         }
 
@@ -357,6 +467,11 @@ namespace CustomPaintings
         private void Refresh()
         {
             if (holder == null || target == null) return;
+            shownPath = target.Path;
+            // A picture brings its own rotation, so the button turns the picture showing now.
+            rotation = target.Path != null ? target.Rotation : 0;
+            if (!CanExclude) excluding = false;
+            titleText.text = excluding ? "Include or Exclude Pictures" : "Choose a Picture";
             pathText.text = Trim(PathLabel(), 70);
             SetVisible(backButton, !AtTop);
             SetText(searchButton, searchFocused ? query + "_" : query.Length > 0 ? query : "Search this folder",
@@ -383,12 +498,14 @@ namespace CustomPaintings
                     continue;
                 }
                 cell.Entry = shown[index];
+                cell.Excluded = target.IsRandom && PictureLibrary.IsWithin(cell.Entry.Path, target.Source) &&
+                    PictureLibrary.IsExcluded(cell.Entry.Path, target.Excluded);
                 if (cell.Entry.IsFolder)
                 {
                     SetVisible(cell.Folder, true);
                     cell.Thumb.gameObject.SetActive(false);
-                    SetText(cell.Folder, Wrap(cell.Entry.Name, 13, 3), Ink);
-                    cell.Caption.text = "folder";
+                    SetText(cell.Folder, Wrap(cell.Entry.Name, 13, 3), cell.Excluded ? MutedInk : Ink);
+                    cell.Caption.text = cell.Excluded ? "excluded" : "folder";
                     cell.Caption.color = MutedInk;
                     cell.Status.text = "";
                 }
@@ -396,7 +513,7 @@ namespace CustomPaintings
                 {
                     SetVisible(cell.Folder, false);
                     cell.Caption.text = Trim(cell.Entry.Name, 22);
-                    cell.Caption.color = SamePath(cell.Entry.Path, target.Path) ? MarkInk : Ink;
+                    cell.Caption.color = PictureLibrary.SamePath(cell.Entry.Path, target.Path) ? MarkInk : cell.Excluded ? MutedInk : Ink;
                     ShowThumbnail(cell);
                     if (cell.WaitingForThumbnail) wanted.Add(cell.Entry.Path);
                 }
@@ -407,10 +524,21 @@ namespace CustomPaintings
             pageText.text = message == null && pages > 1 ? "Page " + (page + 1) + " of " + pages : "";
             SetVisible(previousButton, message == null && page > 0);
             SetVisible(nextButton, message == null && page < pages - 1);
+            SetVisible(randomButton, !AtTop || target.IsRandom);
+            SetText(randomButton, "Random Picture", target.IsRandom ? MarkInk : Ink);
+            SetVisible(excludeButton, CanExclude);
+            SetText(excludeButton, excluding ? "Browse" : "Exclude", Ink);
+            SetVisible(intervalButton, target.IsRandom && !Plugin.ChangeAllPaintings);
+            string intervalLabel = intervalFocused
+                ? intervalText.Length == 0 ? "Type minutes_" : "Change every " + intervalText + "_ min"
+                : target.Interval == 0 ? "Change on load only" : "Change every " + target.Interval + " min";
+            SetText(intervalButton, intervalLabel, Ink);
 
             for (int i = 0; i < modeButtons.Length; i++)
                 SetText(modeButtons[i], ((FitMode)i).ToString(), (FitMode)i == mode ? MarkInk : Ink);
+            SetVisible(rotateButton, target.Path != null);
             SetText(rotateButton, "Rotation: " + rotation, Ink);
+            SetText(filterButton, "Filter: " + filter, filter == PictureFilter.None ? Ink : MarkInk);
             bool fit = mode == FitMode.Fit;
             borderLabel.text = fit ? "Border" : "";
             for (int i = 0; i < swatchButtons.Length; i++)
@@ -428,13 +556,13 @@ namespace CustomPaintings
             if (thumbnail != null)
             {
                 cell.ThumbMaterial.mainTexture = thumbnail;
-                cell.ThumbMaterial.color = Color.white;
+                cell.ThumbMaterial.color = cell.Excluded ? ExcludedTint : Color.white;
                 float aspect = thumbnail.width / (float)thumbnail.height;
                 float width = ThumbWidth, height = ThumbWidth / aspect;
                 if (height > ThumbHeight) { height = ThumbHeight; width = ThumbHeight * aspect; }
                 cell.Thumb.transform.localScale = new Vector3(width, height, 1f);
                 cell.Thumb.gameObject.SetActive(true);
-                cell.Status.text = "";
+                cell.Status.text = cell.Excluded ? "excluded" : "";
                 cell.WaitingForThumbnail = false;
                 return;
             }
@@ -533,11 +661,13 @@ namespace CustomPaintings
             blocker.transform.localPosition = new Vector3(0f, 0f, .06f);
             blocker.AddComponent<BoxCollider>().size = new Vector3(PaperWidth, PaperHeight, .02f);
 
-            Label("Choose a Picture", 0f, 1.60f, .017f, Ink);
+            titleText = Label("Choose a Picture", 0f, 1.60f, .017f, Ink);
             pathText = Label("", 0f, 1.43f, .0095f, Ink);
-            backButton = Button("Back", -2.25f, 1.27f, .50f, .17f, Back);
-            searchButton = Button("Search this folder", .05f, 1.27f, 3.20f, .17f, () => { searchFocused = true; Refresh(); });
-            clearButton = Button("Clear", 2.30f, 1.27f, .48f, .17f, () => { query = ""; page = 0; Filter(); Refresh(); });
+            Button("Original Art", -2.17f, 1.27f, .74f, .17f, () => { target.ChooseOriginal(); Close(); });
+            // Centred under the title, with Clear beside it while there is a search.
+            searchButton = Button("Search this folder", 0f, 1.27f, 2.40f, .17f, () => { searchFocused = true; Refresh(); });
+            clearButton = Button("Clear", 1.48f, 1.27f, .48f, .17f, () => { query = ""; page = 0; Filter(); Refresh(); });
+            randomButton = Button("Random Picture", 2.17f, 1.27f, .74f, .17f, ToggleRandom);
             messageText = Label("", 0f, 0f, .0100f, Ink);
 
             for (int i = 0; i < PerPage; i++)
@@ -568,18 +698,21 @@ namespace CustomPaintings
             for (int i = 0; i < Swatches.Length; i++)
             {
                 string color = Swatches[i];
-                swatchButtons[i] = Flat("border " + color, -.38f + i * .25f, -1.48f, .03f, out var material);
+                swatchButtons[i] = Flat("border " + color, -.45f + i * .21f, -1.48f, .03f, out var material);
                 PictureFit.ParseColor(color, out float r, out float g, out float b);
                 material.color = new Color(r, g, b, 1f);
                 swatchButtons[i].Clicked = () => SetBackground(color);
             }
 
+            filterButton = Button("Filter: None", 1.47f, -1.48f, .60f, .15f, CycleFilter);
             rotateButton = Button("Rotation: 0", 2.18f, -1.48f, .70f, .15f, Rotate);
 
-            Button("Original Art", -2.15f, -1.72f, .78f, .17f, () => { target.ChooseOriginal(); Close(); });
+            backButton = Button("Back", -2.20f, -1.72f, .60f, .17f, Back);
+            excludeButton = Button("Exclude", -1.30f, -1.72f, .70f, .17f, () => { excluding = !excluding; Refresh(); });
             previousButton = Button("<", -.60f, -1.72f, .27f, .17f, () => ChangePage(-1));
             pageText = Label("", 0f, -1.72f, .0095f, Ink);
             nextButton = Button(">", .60f, -1.72f, .27f, .17f, () => ChangePage(1));
+            intervalButton = Button("Change every 10 min", 1.32f, -1.72f, .96f, .17f, ToggleInterval);
             Button("Close", 2.20f, -1.72f, .60f, .17f, Close);
         }
 
@@ -625,12 +758,7 @@ namespace CustomPaintings
             var button = surface.gameObject.AddComponent<MenuButton>();
             button.Area = () => new Rect(x - width / 2f, y - height / 2f, width, height);
             targets.Add(button);
-            button.Clicked = () =>
-            {
-                // Clicking anything else ends typing in the search field.
-                if (button != searchButton) searchFocused = false;
-                onClick();
-            };
+            button.Clicked = onClick;
             button.lookText = "";
             button.description = "";
             buttonWidths[button] = width;

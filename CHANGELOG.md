@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.4
+
+### New
+- `Random Picture` shows a random picture from the selected folder, changed when the game loads or on a timer
+  - The random picture and timer settings can be set per painting
+- `Exclude` leaves selected folders/pictures out of random selection
+- Pictures remember their rotation
+- Added the `Filter` option, which offers an `Oil` or `Pixel` look. Intensity can be adjusted in the config
+- Reopening the picture menu within 5 minutes returns to the same folder and page
+
+### Changed
+- The `Back` button has been moved to the bottom of the menu
+
+### Fixed
+- Closing the picture menu no longer picks up the painting if it isn't nailed down
+
 ## 0.1.10
 
 ### Added

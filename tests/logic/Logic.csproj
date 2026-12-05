@@ -11,5 +11,7 @@
     <Compile Include="../../src/PictureFit.cs" />
     <Compile Include="../../src/PictureStore.cs" />
     <Compile Include="../../src/PictureLibrary.cs" />
+    <Compile Include="../../src/PictureMemory.cs" />
+    <Compile Include="../../src/PictureFilters.cs" />
   </ItemGroup>
 </Project>

@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Threading;
 using UnityEngine;
 using UnityEngine.Networking;
 
@@ -9,7 +10,8 @@ namespace CustomPaintings
     // Loads picture files into textures, one at a time so no single frame does much work.
     // Unity's texture download handler decodes the file. The result is drawn on the GPU into
     // a texture of the final size, with mipmaps for distance viewing, then optionally
-    // compressed. Each file is loaded once and shared by every painting that shows it.
+    // compressed. A filter, if any, runs on a worker thread before compression. Each file is loaded
+    // once per filter and shared by every painting that shows it that way.
     internal sealed class PictureTextures : MonoBehaviour
     {
         public const int ThumbnailSide = 192;
@@ -21,6 +23,8 @@ namespace CustomPaintings
 
         private sealed class Entry
         {
+            public string Path;
+            public PictureFilter Filter;
             public Texture2D Texture;
             public float Aspect;
             public bool Loading;
@@ -30,6 +34,7 @@ namespace CustomPaintings
             public string Stamp;
             public int MaxSize;
             public bool Compressed;
+            public int Strength;
             public readonly HashSet<PaintingPicture> Owners = new HashSet<PaintingPicture>();
         }
 
@@ -47,13 +52,17 @@ namespace CustomPaintings
 
         private void Awake() => Instance = this;
 
+        // "|" cannot appear in a Windows path, so a filtered picture never shares a plain one's key.
+        private static string Key(string path, PictureFilter filter) => filter == PictureFilter.None ? path : path + "|" + filter;
+
         // The painting is told once the picture is ready, and again if it is reloaded.
-        public void Acquire(string path, PaintingPicture owner)
+        public void Acquire(string path, PictureFilter filter, PaintingPicture owner)
         {
-            if (!pictures.TryGetValue(path, out var entry))
+            string key = Key(path, filter);
+            if (!pictures.TryGetValue(key, out var entry))
             {
-                entry = TakeKept(path) ?? new Entry();
-                pictures.Add(path, entry);
+                entry = TakeKept(key) ?? new Entry { Path = path, Filter = filter };
+                pictures.Add(key, entry);
             }
             entry.Owners.Add(owner);
             if (entry.Texture != null) owner.OnPictureReady(entry.Texture, entry.Aspect);
@@ -61,17 +70,19 @@ namespace CustomPaintings
             {
                 // A file that failed earlier is tried again, in case it has been put back.
                 entry.Failed = false;
-                Enqueue(path, entry);
+                Enqueue(key, entry);
             }
         }
 
-        public void Release(string path, PaintingPicture owner)
+        public void Release(string path, PictureFilter filter, PaintingPicture owner)
         {
-            if (path == null || !pictures.TryGetValue(path, out var entry)) return;
+            if (path == null) return;
+            string key = Key(path, filter);
+            if (!pictures.TryGetValue(key, out var entry)) return;
             entry.Owners.Remove(owner);
             if (entry.Owners.Count > 0 || entry.Loading) return;
-            pictures.Remove(path);
-            if (entry.Texture != null) Keep(path, entry);
+            pictures.Remove(key);
+            if (entry.Texture != null) Keep(key, entry);
         }
 
         private void Keep(string path, Entry entry)
@@ -88,14 +99,15 @@ namespace CustomPaintings
         }
 
         // A kept picture is reused only if its file and the settings are unchanged.
-        private Entry TakeKept(string path)
+        private Entry TakeKept(string key)
         {
-            int index = kept.FindIndex(pair => string.Equals(pair.Key, path, StringComparison.OrdinalIgnoreCase));
+            int index = kept.FindIndex(pair => string.Equals(pair.Key, key, StringComparison.OrdinalIgnoreCase));
             if (index < 0) return null;
             var entry = kept[index].Value;
             kept.RemoveAt(index);
             if (entry.Texture != null && entry.MaxSize == Plugin.MaxSize && entry.Compressed == Plugin.Compress &&
-                entry.Stamp != null && entry.Stamp == Stamp(path)) return entry;
+                entry.Strength == Plugin.FilterStrength(entry.Filter) &&
+                entry.Stamp != null && entry.Stamp == Stamp(entry.Path)) return entry;
             if (entry.Texture != null) Destroy(entry.Texture);
             return null;
         }
@@ -130,6 +142,18 @@ namespace CustomPaintings
         {
             DropKept();
             foreach (var pair in pictures) ReloadEntry(pair.Key, pair.Value);
+        }
+
+        // After a filter's strength changes, only pictures shown with that filter are prepared again.
+        public void ReloadFilter(PictureFilter filter)
+        {
+            kept.RemoveAll(pair =>
+            {
+                if (pair.Value.Filter != filter) return false;
+                if (pair.Value.Texture != null) Destroy(pair.Value.Texture);
+                return true;
+            });
+            foreach (var pair in pictures) if (pair.Value.Filter == filter) ReloadEntry(pair.Key, pair.Value);
         }
 
         private void ReloadEntry(string path, Entry entry)
@@ -179,11 +203,11 @@ namespace CustomPaintings
             Pump();
         }
 
-        private void Enqueue(string path, Entry entry)
+        private void Enqueue(string key, Entry entry)
         {
             if (entry.Loading) return;
             entry.Loading = true;
-            pictureQueue.Enqueue(path);
+            pictureQueue.Enqueue(key);
             Pump();
         }
 
@@ -218,22 +242,25 @@ namespace CustomPaintings
             finally { working = false; }
         }
 
-        private IEnumerator LoadPicture(string path)
+        private IEnumerator LoadPicture(string key)
         {
-            if (!pictures.TryGetValue(path, out var entry)) yield break;
+            if (!pictures.TryGetValue(key, out var entry)) yield break;
+            string path = entry.Path;
             Texture2D result = null;
             float aspect = 0f;
             string stamp = Stamp(path);
             int maxSize = Plugin.MaxSize;
             bool compressed = Plugin.Compress;
-            yield return Decode(path, maxSize, true, compressed, (texture, sourceAspect) => { result = texture; aspect = sourceAspect; });
+            int strength = Plugin.FilterStrength(entry.Filter);
+            int side = entry.Filter == PictureFilter.None ? maxSize : Math.Min(maxSize, PictureFilters.MaxSide);
+            yield return Decode(path, side, true, compressed, entry.Filter, strength, (texture, sourceAspect) => { result = texture; aspect = sourceAspect; });
             entry.Loading = false;
             // Every painting released it while it loaded.
             if (entry.Owners.Count == 0)
             {
                 if (result != null) Destroy(result);
                 if (entry.Texture != null) Destroy(entry.Texture);
-                pictures.Remove(path);
+                pictures.Remove(key);
                 yield break;
             }
             // Settings changed while this load was running.
@@ -256,17 +283,18 @@ namespace CustomPaintings
                 entry.Stamp = stamp;
                 entry.MaxSize = maxSize;
                 entry.Compressed = compressed;
+                entry.Strength = strength;
                 foreach (var owner in new List<PaintingPicture>(entry.Owners)) owner.OnPictureReady(result, aspect);
                 if (old != null) Destroy(old);
             }
-            if (reload) ReloadEntry(path, entry);
+            if (reload) ReloadEntry(key, entry);
         }
 
         private IEnumerator LoadThumbnail(string path)
         {
             Texture2D result = null;
             loadingThumbnail = path;
-            yield return Decode(path, ThumbnailSide, false, true, (texture, _) => result = texture);
+            yield return Decode(path, ThumbnailSide, false, true, PictureFilter.None, 0, (texture, _) => result = texture);
             loadingThumbnail = null;
             if (result != null && thumbnails.ContainsKey(path)) { Destroy(result); yield break; }
             // Cleared while loading: the picker has closed.
@@ -275,7 +303,17 @@ namespace CustomPaintings
             else failedThumbnails.Add(path);
         }
 
-        private static IEnumerator Decode(string path, int maxSide, bool mipmaps, bool compress, Action<Texture2D, float> done)
+        // Filled in on a worker thread.
+        private sealed class FilterJob
+        {
+            public byte[] Pixels;
+            public int Width, Height;
+            public Exception Error;
+            public volatile bool Done;
+        }
+
+        private static IEnumerator Decode(string path, int maxSide, bool mipmaps, bool compress,
+            PictureFilter filter, int strength, Action<Texture2D, float> done)
         {
             string uri;
             try { uri = new Uri(System.IO.Path.GetFullPath(path)).AbsoluteUri; }
@@ -294,11 +332,54 @@ namespace CustomPaintings
                 texture = ReadBack(path, request, maxSide, mipmaps, out aspect);
             }
             if (texture == null) { done(null, 0f); yield break; }
-            // Readback, mipmaps and compression each take a frame of their own.
+            // Readback, filtering, mipmaps and compression each take a frame of their own.
             bool finished = false;
             try
             {
                 yield return null;
+                if (filter != PictureFilter.None)
+                {
+                    // The raw data is the picture followed by space for its mipmaps, which Apply fills.
+                    var job = new FilterJob { Width = texture.width, Height = texture.height };
+                    if (!Step(path, () => job.Pixels = texture.GetRawTextureData())) yield break;
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        try { job.Pixels = PictureFilters.Apply(filter, strength, job.Pixels, job.Width, job.Height, out job.Width, out job.Height); }
+                        catch (Exception exception) { job.Error = exception; }
+                        finally { job.Done = true; }
+                    });
+                    while (!job.Done) yield return null;
+                    if (job.Error != null)
+                    {
+                        Plugin.Log.LogWarning($"Could not filter picture {path}: {job.Error.Message}");
+                        yield break;
+                    }
+                    if (filter == PictureFilter.Pixel)
+                    {
+                        // Small and drawn with hard edges. Its sides are rarely multiples of 4, so it
+                        // stays uncompressed, which at this size costs little.
+                        Texture2D small = null;
+                        if (!Step(path, () =>
+                        {
+                            small = new Texture2D(job.Width, job.Height, TextureFormat.RGB24, mipmaps, false);
+                            var colors = new Color32[job.Width * job.Height];
+                            for (int i = 0; i < colors.Length; i++)
+                                colors[i] = new Color32(job.Pixels[i * 3], job.Pixels[i * 3 + 1], job.Pixels[i * 3 + 2], 255);
+                            small.SetPixels32(colors);
+                            small.wrapMode = TextureWrapMode.Clamp;
+                            small.filterMode = FilterMode.Point;
+                        }))
+                        {
+                            if (small != null) Destroy(small);
+                            yield break;
+                        }
+                        Destroy(texture);
+                        texture = small;
+                        compress = false;
+                    }
+                    else if (!Step(path, () => texture.LoadRawTextureData(job.Pixels))) yield break;
+                    yield return null;
+                }
                 if (!Step(path, () => texture.Apply(mipmaps, !compress))) yield break;
                 if (compress)
                 {

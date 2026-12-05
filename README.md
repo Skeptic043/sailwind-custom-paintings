@@ -16,14 +16,13 @@ Install Custom Paintings through [Sailwind Mod Synchronizer](https://github.com/
 
 ## How it works
 
-- Add your picture folders to `Picture folders` in the settings. PNG and JPG pictures are supported
-- Look at or hold an owned painting and press R to choose a picture from your selected folder(s). Nailed paintings don't show the highlight prompt but still allow changing their picture
-- The `Original Art` button restores the painting back to its standard look
-- Each painting keeps its respective picture stored across saves, and removing the mod returns the painting to normal safely
+![Two custom paintings in a ship's cabin, one with the Oil filter](https://raw.githubusercontent.com/Skeptic043/sailwind-custom-paintings/main/assets/paintings.jpg)
+
+Add your `Picture folders` in the settings, then look at or hold a painting you own and press R to open the picture menu. From there you can pick a PNG or JPG from your folders, or use `Random Picture` to have the painting change between pictures from a folder on its own. The menu also lets you fit, rotate or filter the picture, and `Original Art` resets the painting to it's default look. Nailed paintings can be changed too, even though they don't show the prompt.
 
 ## Configuration
 
-Settings can be found in `BepInEx/config/com.skeptic043.sailwind.custompaintings.cfg` after the first launch, or in game with [BepInEx Configuration Manager](https://github.com/BepInEx/BepInEx.ConfigurationManager). Additional folders show the next time you open the picture selection interface. Size and compression changes apply immediately.
+Settings can be found in `BepInEx/config/com.skeptic043.sailwind.custompaintings.cfg` after the first launch, or in game with [BepInEx Configuration Manager](https://github.com/BepInEx/BepInEx.ConfigurationManager). Changes made apply immediately.
 
 | Setting | Default | Options |
 | --- | --- | --- |
@@ -33,6 +32,11 @@ Settings can be found in `BepInEx/config/com.skeptic043.sailwind.custompaintings
 | `Screenshot key` | `F2` | The key that saves a screenshot. |
 | `Screenshot folder` | Blank | Where screenshots are saved. Blank uses `BepInEx/Custom Paintings Screenshots`. |
 | `Screenshot notification` | `true` | Shows a "Screenshot taken" notification after each screenshot. |
+| `Random interval` | `10` | Minutes between picture change with random paintings enabled. |
+| `Random changes` | `All paintings` | Intervals apply to all paintings or are set per painting (`Per painting`). |
+| `Shared exclusions` | `false` | Exclusions apply globally when enabled. Exclusions apply per painting when disabled. |
+| `Oil strength` | `50` | How strongly the `Oil` filter turns pictures into brush strokes, from `0` to `100`. |
+| `Pixelation` | `50` | How large the `Pixel` filter's pixels are, from `0` (256 across) to `100` (32 across). |
 
 ## Compatibility
 

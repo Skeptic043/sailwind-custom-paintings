@@ -76,6 +76,78 @@ namespace CustomPaintings
 
         public static int PageCount(int count, int perPage) => Math.Max(1, (count + perPage - 1) / perPage);
 
+        public static string Normalize(string path) =>
+            path?.Replace(System.IO.Path.AltDirectorySeparatorChar, System.IO.Path.DirectorySeparatorChar)
+                .TrimEnd(System.IO.Path.DirectorySeparatorChar);
+
+        public static bool SamePath(string a, string b) =>
+            string.Equals(Normalize(a), Normalize(b), StringComparison.OrdinalIgnoreCase);
+
+        // The path itself or anything below it. "D:\Pics2" is not inside "D:\Pics".
+        public static bool IsWithin(string path, string folder)
+        {
+            string p = Normalize(path), f = Normalize(folder);
+            if (string.IsNullOrEmpty(p) || string.IsNullOrEmpty(f)) return false;
+            return p.Equals(f, StringComparison.OrdinalIgnoreCase) ||
+                p.StartsWith(f + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // An excluded folder also excludes everything below it.
+        public static bool IsExcluded(string path, List<string> excluded)
+        {
+            if (excluded == null) return false;
+            foreach (string entry in excluded) if (IsWithin(path, entry)) return true;
+            return false;
+        }
+
+        // Adds the folder or picture to the exclusions, or takes it out again.
+        public static void ToggleExcluded(List<string> excluded, string path)
+        {
+            int index = excluded.FindIndex(entry => SamePath(entry, path));
+            if (index >= 0) excluded.RemoveAt(index);
+            else excluded.Add(Normalize(path));
+        }
+
+        // Every picture in the folder and all its subfolders. A folder that cannot be read is skipped.
+        public static List<string> Collect(string source)
+        {
+            var pictures = new List<string>();
+            var folders = new Stack<string>();
+            folders.Push(source);
+            while (folders.Count > 0)
+            {
+                string folder = folders.Pop();
+                try
+                {
+                    foreach (string file in Directory.GetFiles(folder))
+                        if (IsPicture(file)) pictures.Add(file);
+                    foreach (string child in Directory.GetDirectories(folder)) folders.Push(child);
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException) { }
+            }
+            return pictures;
+        }
+
+        // A random picture that is not the current one, without repeats until every picture has
+        // been shown. Null when there are no pictures; the current one when it is the only one.
+        public static string NextRandom(List<string> candidates, string current, HashSet<string> shown, Random random)
+        {
+            if (candidates.Count == 0) return null;
+            // The picture showing now counts as shown in this round.
+            if (current != null) shown.Add(current);
+            var fresh = candidates.FindAll(path => !shown.Contains(path));
+            if (fresh.Count == 0)
+            {
+                shown.Clear();
+                if (current != null) shown.Add(current);
+                fresh = candidates.FindAll(path => !SamePath(path, current));
+                if (fresh.Count == 0) return candidates[0];
+            }
+            string pick = fresh[random.Next(fresh.Count)];
+            shown.Add(pick);
+            return pick;
+        }
+
         // Compares names the way people number files: "photo 2" comes before "photo 10".
         public static int NaturalCompare(string a, string b)
         {

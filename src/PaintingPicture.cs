@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -23,13 +24,31 @@ namespace CustomPaintings
         private MeshRenderer overlay;
         private Material overlayMaterial;
         private bool failureReported;
+        private readonly List<string> excluded = new List<string>();
+        // The last pick from the save, shown again if nothing new can be picked.
+        private string savedPick;
+        // The previous picture, kept on the canvas until the new one is ready.
+        private string fading;
+        private PictureFilter fadingFilter;
+        // The filter of the texture held for Path.
+        private PictureFilter heldFilter;
 
         // The picture this painting shows or is waiting for, or null for its own art.
         public string Path { get; private set; }
         public FitMode Mode { get; private set; } = FitMode.Fill;
         public string Background { get; private set; } = PictureRecord.DefaultBackground;
         public int Rotation { get; private set; }
+        public PictureFilter Filter { get; private set; }
         public bool CanChoose => item != null && item.sold && saveable != null && saveable.instanceId != 0;
+        public int InstanceId => saveable != null ? saveable.instanceId : 0;
+        // The folder this painting picks random pictures from, or null when it shows one chosen picture.
+        public string Source { get; private set; }
+        public bool IsRandom => Source != null;
+        // Minutes between picks when intervals are set per painting.
+        public int Interval { get; private set; }
+        // Pictures already shown in this round of random picks.
+        public HashSet<string> Shown { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public List<string> Excluded => Plugin.SharedExclusions ? Plugin.Memory.Excluded : excluded;
 
         // All 34 native paintings are plain ShipItems named "painting" with the canvas first.
         public static bool IsPainting(ShipItem item) =>
@@ -57,45 +76,152 @@ namespace CustomPaintings
                 Mode = record.FitMode;
                 Background = record.BackgroundColor;
                 Rotation = record.TurnDegrees;
-                Show(record.Path);
+                Filter = record.FilterKind;
+                if (record.Source == null) Show(record.Path);
+                else
+                {
+                    // A random painting shows a new pick each time it loads.
+                    Source = record.Source;
+                    Interval = record.Interval;
+                    if (record.Excluded != null) excluded.AddRange(record.Excluded);
+                    savedPick = record.Path;
+                    RandomPictures.Instance?.Add(this);
+                    RandomPictures.Instance?.Request(this);
+                }
             }
         }
 
-        public void Choose(string path, FitMode mode, string background, int rotation)
+        // A picture chosen in the menu ends random picking. The painting's own exclusions stay in its
+        // record until Original Art removes it.
+        public void Choose(string path, FitMode mode, string background, int rotation, PictureFilter filter)
         {
             if (!CanChoose) return;
+            EndRandom();
+            Filter = filter;
+            Use(path, mode, background, rotation);
+        }
+
+        public void ChooseRandom(string folder, FitMode mode, string background, PictureFilter filter)
+        {
+            if (!CanChoose) return;
+            // A painting that is already random keeps its own interval.
+            if (!IsRandom) Interval = Plugin.RandomInterval;
+            Source = PictureLibrary.Normalize(folder);
+            savedPick = null;
+            Shown.Clear();
+            Mode = mode;
+            Background = background;
+            Filter = filter;
+            // Saved as random straight away, keeping the current picture until the first pick.
+            if (Path != null) Use(Path, mode, background, Rotation);
+            RandomPictures.Instance?.Add(this);
+            RandomPictures.Instance?.Request(this, rescan: true);
+        }
+
+        // Null keeps the current picture, for a folder with nothing to pick.
+        public void ShowRandom(string pick)
+        {
+            if (!IsRandom || !CanChoose) return;
+            pick = pick ?? Path ?? savedPick;
+            savedPick = null;
+            // Nothing to pick and nothing showing: the painting keeps its original art and is not random.
+            if (pick == null) EndRandom();
+            else Use(pick, Mode, Background, Plugin.Memory.Rotation(pick));
+        }
+
+        // The current picture, if it is now excluded, is replaced straight away.
+        public void ToggleExcluded(string path)
+        {
+            if (Plugin.SharedExclusions) Plugin.ToggleSharedExcluded(path);
+            else
+            {
+                PictureLibrary.ToggleExcluded(excluded, path);
+                if (Path != null && CanChoose) Use(Path, Mode, Background, Rotation);
+            }
+            if (IsRandom && Path != null && PictureLibrary.IsExcluded(Path, Excluded)) RandomPictures.Instance?.Request(this);
+        }
+
+        // Random off: the picture showing now stays as a chosen picture.
+        public void StopRandom()
+        {
+            EndRandom();
+            if (Path != null && CanChoose) Use(Path, Mode, Background, Rotation);
+        }
+
+        public void SetInterval(int minutes)
+        {
+            if (!IsRandom) return;
+            Interval = minutes;
+            RandomPictures.Instance?.Restart(this);
+            if (Path != null && CanChoose) Use(Path, Mode, Background, Rotation);
+        }
+
+        private void EndRandom()
+        {
+            Source = null;
+            savedPick = null;
+            Shown.Clear();
+            RandomPictures.Instance?.Remove(this);
+        }
+
+        private void Use(string path, FitMode mode, string background, int rotation)
+        {
             Mode = mode;
             Background = background;
             Rotation = PictureFit.Rotation(rotation);
-            Plugin.Store.Set(saveable.instanceId, saveable.prefabIndex, path, mode, background, Rotation);
+            Plugin.Store.Set(saveable.instanceId, saveable.prefabIndex, path, mode, background, Rotation, Source, excluded, Interval, Filter);
             failureReported = false;
+            bool same = path == Path && Filter == heldFilter;
             // Choosing the same picture again retries a file that could not be loaded.
-            if (path == Path && picture == null) Show(null, false);
-            if (path == Path) Apply();
+            if (same && picture == null) Show(null, false);
+            if (same && Path != null) Apply();
             else Show(path);
         }
 
-        // Changes how the current picture sits in its frame.
-        public void SetFit(FitMode mode, string background, int rotation)
+        // Changes how the current picture sits in its frame and how it is filtered.
+        public void SetFit(FitMode mode, string background, int rotation, PictureFilter filter)
         {
-            if (Path == null) return;
-            Choose(Path, mode, background, rotation);
+            // Kept for a random painting's first pick when nothing shows yet.
+            if (IsRandom) Filter = filter;
+            if (Path == null || !CanChoose) return;
+            Filter = filter;
+            Use(Path, mode, background, rotation);
         }
 
         public void ChooseOriginal()
         {
+            EndRandom();
             if (saveable != null) Plugin.Store.Remove(saveable.instanceId);
             Show(null, true);
         }
 
+        // Shows the picture with the painting's filter.
         private void Show(string path, bool restore = true)
         {
-            if (path == Path) return;
-            PictureTextures.Instance?.Release(Path, this);
+            if (path == Path && (path == null || Filter == heldFilter)) return;
+            // A shown picture stays held until its replacement is ready, so it is not unloaded while
+            // still on the canvas when many paintings change at once.
+            if (path != null && picture != null && fading == null)
+            {
+                fading = Path;
+                fadingFilter = heldFilter;
+            }
+            else PictureTextures.Instance?.Release(Path, heldFilter, this);
+            if (path == null) ReleaseFading();
+            // Going back to the picture still showing: it is already held.
+            else if (fadingFilter == Filter && string.Equals(fading, path, StringComparison.OrdinalIgnoreCase)) fading = null;
             Path = path;
+            heldFilter = Filter;
             picture = null;
             if (path == null) { if (restore) RestoreOriginal(); }
-            else PictureTextures.Instance?.Acquire(path, this);
+            else PictureTextures.Instance?.Acquire(path, Filter, this);
+        }
+
+        private void ReleaseFading()
+        {
+            if (fading == null) return;
+            PictureTextures.Instance?.Release(fading, fadingFilter, this);
+            fading = null;
         }
 
         public void OnPictureReady(Texture2D texture, float aspect)
@@ -103,6 +229,7 @@ namespace CustomPaintings
             picture = texture;
             pictureAspect = aspect;
             Apply();
+            ReleaseFading();
         }
 
         private void Apply()
@@ -178,6 +305,7 @@ namespace CustomPaintings
         {
             picture = null;
             RestoreOriginal();
+            ReleaseFading();
             if (failureReported) return;
             failureReported = true;
             Plugin.Log.LogWarning("A painting keeps its original art because its picture could not be loaded: " + Path);
@@ -193,7 +321,9 @@ namespace CustomPaintings
 
         private void OnDestroy()
         {
-            PictureTextures.Instance?.Release(Path, this);
+            RandomPictures.Instance?.Remove(this);
+            PictureTextures.Instance?.Release(Path, heldFilter, this);
+            ReleaseFading();
             if (custom != null) Destroy(custom);
             if (overlayMaterial != null) Destroy(overlayMaterial);
         }

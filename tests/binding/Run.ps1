@@ -32,7 +32,7 @@ try {
     # Members the plugin reads directly. A missing one would fail at runtime, not at patch time.
     $all = [Reflection.BindingFlags]'Instance,Static,Public,NonPublic'
     $members = @(
-        @('GameState', 'modData'), @('GameState', 'currentlyLoading'), @('GameState', 'inCursorMenu'),
+        @('GameState', 'modData'), @('GameState', 'currentlyLoading'), @('GameState', 'playing'), @('GameState', 'inCursorMenu'),
         @('GameState', 'sleeping'), @('GameState', 'inBed'), @('BoatCamera', 'on'),
         @('SaveablePrefab', 'instanceId'), @('SaveablePrefab', 'prefabIndex'),
         @('ShipItem', 'sold'), @('ShipItem', 'nailed'), @('ShipItem', 'name'),
@@ -47,8 +47,10 @@ try {
         @('MouseButtonPointer', 'instance'), @('MouseButtonPointer', 'controllerPointer'),
         @('UISoundPlayer', 'instance'), @('UISoundPlayer', 'PlayUISound'), @('UISoundPlayer', 'PlayUIClickSound'),
         @('GoPointerButton', 'overrideEnableOutline'))
-    if (@($oculus.GetType('GameInput', $true).GetMember('GetKeyDown', $all)).Count -eq 0) { throw 'Missing native member: GameInput.GetKeyDown' }
-    Write-Output 'MEMBER PASS: GameInput.GetKeyDown'
+    foreach ($name in @('GetKeyDown', 'GetKey')) {
+        if (@($oculus.GetType('GameInput', $true).GetMember($name, $all)).Count -eq 0) { throw "Missing native member: GameInput.$name" }
+        Write-Output "MEMBER PASS: GameInput.$name"
+    }
     foreach ($pair in $members) {
         $type = $game.GetType($pair[0], $true)
         if (@($type.GetMember($pair[1], $all)).Count -eq 0) { throw "Missing native member: $($pair[0]).$($pair[1])" }
