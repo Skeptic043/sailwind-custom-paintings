@@ -1,3 +1,5 @@
+![Custom Paintings icon](https://raw.githubusercontent.com/Skeptic043/sailwind-custom-paintings/main/icon.png)
+
 # Custom Paintings
 
 Change purchased paintings to display custom images of your choice
